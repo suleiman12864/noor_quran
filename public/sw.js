@@ -4,7 +4,24 @@ const BASE_URL = new URL('./', self.location.href)
 const APP_URL = BASE_URL.href
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(self.skipWaiting())
+  event.waitUntil((async () => {
+    const response = await fetch(APP_URL)
+    if (!response.ok) throw new Error('The app shell could not be cached.')
+    const html = await response.clone().text()
+    const assets = [
+      new URL('quran-data.json', APP_URL),
+      ...[...html.matchAll(/(?:src|href)="([^"]+\.(?:js|css))"/g)]
+        .map((match) => new URL(match[1], APP_URL))
+    ].filter((url) => url.origin === self.location.origin)
+    const cache = await caches.open(APP_CACHE)
+    await cache.put(APP_URL, response)
+    await Promise.all(assets.map(async (url) => {
+      const assetResponse = await fetch(url)
+      if (!assetResponse.ok) throw new Error(`An app asset could not be cached: ${url.pathname}`)
+      await cache.put(url.href, assetResponse)
+    }))
+    await self.skipWaiting()
+  })())
 })
 
 self.addEventListener('activate', (event) => {

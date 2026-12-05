@@ -29,6 +29,7 @@ const tafsirEditions = [
   { id: 'ar.jalalayn', name: 'Tafsir al-Jalalayn' },
 ]
 const initialProgress = readJSON(STORAGE.progress, { surah: 1, ayah: 1 })
+let quranDataPromise
 const icons = {
   arrowLeft: '<path d="m15 18-6-6 6-6"/><path d="M20 12H9"/>',
   arrowRight: '<path d="m9 18 6-6-6-6"/><path d="M4 12h11"/>',
@@ -84,6 +85,7 @@ const state = {
   bookmarks: new Set(readJSON(STORAGE.bookmarks, [])),
   loading: false,
   error: '',
+  offlineNotice: '',
   mobileNavOpen: false,
   requestId: 0,
   libraryLoading: true,
@@ -251,9 +253,24 @@ function renderShell() {
 }
 
 async function fetchSurahs() {
-  const result = await fetchQuranData(`${API}/surah`)
-  if (result.code !== 200 || !Array.isArray(result.data)) throw new Error('Chapter information could not be loaded.')
-  state.surahs = result.data
+  if (!quranDataPromise) {
+    quranDataPromise = fetch(`${import.meta.env.BASE_URL}quran-data.json`)
+      .then((response) => {
+        if (!response.ok) throw new Error('Offline Quran text could not be loaded.')
+        return response.json()
+      })
+      .then((data) => {
+        if (!Array.isArray(data.surahs) || data.surahs.length !== 114) {
+          throw new Error('Offline Quran text is incomplete.')
+        }
+        return data.surahs
+      })
+      .catch((error) => {
+        quranDataPromise = undefined
+        throw error
+      })
+  }
+  state.surahs = await quranDataPromise
   document.querySelector('#chapter-total').textContent = `${state.surahs.length} chapters`
 }
 
@@ -262,47 +279,70 @@ async function loadSurah(number, focusVerse = 1, autoplay = false) {
   state.page = 'reader'
   state.loading = true
   state.error = ''
+  state.offlineNotice = ''
   state.selectedSurah = number
   state.expandedTafsir.clear()
   state.tafsirByVerse = {}
   state.tafsirLoadedFor = ''
   state.tafsirError = ''
+  state.verses = []
   audio.pause()
   renderSidebar()
   renderReader()
   renderPlayer()
 
   try {
-    const editions = `quran-uthmani,${state.translation},en.transliteration,${state.reciter}`
-    const result = await fetchQuranData(`${API}/surah/${number}/editions/${editions}`)
+    await fetchSurahs()
     if (requestId !== state.requestId) return
-    if (result.code !== 200 || result.data?.length < 4) throw new Error('The requested Quran editions are unavailable right now.')
-
-    const [arabic, translation, transliteration, recitation] = result.data
-    state.verses = arabic.ayahs.map((ayah, index) => ({
+    const surah = state.surahs.find((entry) => entry.number === number)
+    if (!surah) throw new Error('The requested chapter could not be found.')
+    state.verses = surah.ayahs.map((ayah) => ({
       number: ayah.numberInSurah,
       globalNumber: ayah.number,
       arabic: formatAyahArabic(ayah.text, number, ayah.numberInSurah),
-      translation: translation.ayahs[index]?.text || '',
-      transliteration: transliteration.ayahs[index]?.text || '',
-      audio: recitation.ayahs[index]?.audio || '',
+      translation: '',
+      transliteration: '',
+      audio: '',
     }))
-    state.selectedSurah = number
     state.activeVerse = Math.min(Math.max(Number(focusVerse) || 1, 1), state.verses.length)
     state.loading = false
-    state.error = ''
     saveProgress(number, state.activeVerse)
     recordReadingVerse(state.verses[state.activeVerse - 1]?.globalNumber)
     renderSidebar()
     renderReader()
     renderPlayer()
     closeMobileNav()
+
+    const editions = `quran-uthmani,${state.translation},en.transliteration,${state.reciter}`
+    const result = await fetchQuranData(`${API}/surah/${number}/editions/${editions}`)
+    if (requestId !== state.requestId) return
+    if (result.code !== 200 || result.data?.length < 4 || result.data.some((edition) => !Array.isArray(edition.ayahs))) {
+      throw new Error('The requested Quran editions are unavailable right now.')
+    }
+
+    const [, translation, transliteration, recitation] = result.data
+    state.verses = state.verses.map((verse, index) => ({
+      ...verse,
+      translation: translation.ayahs[index]?.text || '',
+      transliteration: transliteration.ayahs[index]?.text || '',
+      audio: recitation.ayahs[index]?.audio || '',
+    }))
+    state.offlineNotice = ''
+    renderReader()
+    renderPlayer()
     if (autoplay) playVerse(state.activeVerse)
   } catch (error) {
     if (requestId !== state.requestId) return
     if (autoplay) state.quranPlaylistActive = false
-    state.loading = false
-    state.error = error.message || 'Something went wrong while loading this chapter.'
+    if (!state.verses.length) {
+      state.loading = false
+      state.error = error.message || 'Something went wrong while loading this chapter.'
+      if (!state.surahs.length) state.page = 'surahs'
+    } else {
+      state.offlineNotice = navigator.onLine
+        ? 'Arabic text is available. Translation, transliteration, and recitation could not be loaded.'
+        : 'Reading Arabic text offline. Translation, transliteration, and recitation need an internet connection until cached.'
+    }
     renderReader()
   }
 }
@@ -397,7 +437,9 @@ function renderReader() {
     list.innerHTML = ''
     return
   }
-  message.innerHTML = ''
+  message.innerHTML = state.offlineNotice
+    ? `<div class="reader-state offline-notice">${escapeHtml(state.offlineNotice)}</div>`
+    : ''
   const bismillah = surah.number !== 1 && surah.number !== 9
     ? '<div class="bismillah" lang="ar" dir="rtl">بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ</div>'
     : ''
@@ -436,7 +478,7 @@ function renderHome() {
   heading.innerHTML = `
     <section class="home-greeting">
       <div class="home-greeting-brand"><span class="home-book-mark">${icon('book')}</span><span><small>WELCOME BACK</small><strong>myQuran</strong></span></div>
-      <span class="home-date"><span>${new Intl.DateTimeFormat('en', { weekday: 'short', month: 'short', day: 'numeric' }).format(new Date())}</span><small id="network-status">${navigator.onLine ? 'Online' : 'Offline · cached ayahs'}</small></span>
+      <span class="home-date"><span>${new Intl.DateTimeFormat('en', { weekday: 'short', month: 'short', day: 'numeric' }).format(new Date())}</span><small id="network-status">${navigator.onLine ? 'Online' : 'Offline · Quran text ready'}</small></span>
     </section>
     <div class="home-welcome"><span class="welcome-calligraphy" lang="ar" dir="rtl">اقرأ</span><span class="welcome-caption">A LITTLE CLOSER, EVERY DAY</span></div>
     <button class="home-last-read" data-action="resume-reading" data-surah="${homeSurah?.number || 1}" data-ayah="${resumeAyah}">
@@ -583,7 +625,12 @@ function updateActiveVerse(verseNumber, scroll = true) {
 
 async function playVerse(verseNumber = state.activeVerse) {
   const verse = state.verses.find((entry) => entry.number === verseNumber)
-  if (!verse?.audio) return
+  if (!verse) return
+  if (!verse.audio) {
+    state.offlineNotice = 'Recitation needs an internet connection until it has been cached.'
+    renderReader()
+    return
+  }
   state.repeatCount = 0
   if (state.playbackMode === 'quran') state.quranPlaylistActive = true
   if (state.activeVerse !== verseNumber) updateActiveVerse(verseNumber, false)
@@ -691,7 +738,7 @@ function updateNetworkStatus() {
   const status = document.querySelector('#network-status')
   if (!status) return
   const online = navigator.onLine
-  status.textContent = online ? 'Online' : 'Offline · cached ayahs'
+  status.textContent = online ? 'Online' : 'Offline · Quran text ready'
   status.classList.toggle('is-offline', !online)
 }
 
@@ -966,7 +1013,8 @@ window.addEventListener('online', updateNetworkStatus)
 window.addEventListener('offline', updateNetworkStatus)
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`, { scope: import.meta.env.BASE_URL }).catch(() => {})
+    navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`, { scope: import.meta.env.BASE_URL })
+      .catch((error) => console.error('Offline support could not be enabled.', error))
   })
 }
 fetchSurahs().then(() => {
